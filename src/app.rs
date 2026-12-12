@@ -23,6 +23,39 @@ fn sanitize_fallback(prompt: &str, max_len: usize) -> String {
         .collect()
 }
 
+/// Turn a Claude Code recap into a one-line headline. Recaps usually open
+/// with "We're <goal>, and <state>…"; keep just the goal clause. Recaps that
+/// open some other way fall back to their first sentence.
+fn recap_headline(recap: &str) -> String {
+    const SUBJECTS: [&str; 4] = ["We're ", "You're ", "We were ", "You were "];
+    let text = recap.trim().replace('\u{2019}', "'");
+    let first_sentence = match text.find(". ") {
+        Some(i) => &text[..i],
+        None => text.trim_end_matches('.'),
+    };
+    let Some(goal) = SUBJECTS.iter().find_map(|p| first_sentence.strip_prefix(p)) else {
+        return first_sentence.to_string();
+    };
+    let end = [", and ", "; ", ": "]
+        .iter()
+        .filter_map(|d| goal.find(d))
+        .min()
+        .unwrap_or(goal.len());
+    let mut chars = goal[..end].chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// True when a session should get an abtop-generated `claude --print` title:
+/// it has text to summarize and Claude Code hasn't titled or recapped it.
+fn wants_llm_summary(s: &AgentSession) -> bool {
+    s.recap.is_empty()
+        && s.ai_title.is_empty()
+        && (!s.initial_prompt.is_empty() || !s.first_assistant_text.is_empty())
+}
+
 /// Outcome of an Enter-key jump attempt. Distinct from `Option<String>` so
 /// callers (notably `--exit-on-jump`) can tell a real terminal jump apart from
 /// a no-op (unsupported terminal, or empty session list).
@@ -579,8 +612,7 @@ impl App {
                 .get(&s.session_id)
                 .copied()
                 .unwrap_or(0);
-            let has_input = !s.initial_prompt.is_empty() || !s.first_assistant_text.is_empty();
-            if has_input
+            if wants_llm_summary(s)
                 && !self.summaries.contains_key(&s.session_id)
                 && !self.pending_summaries.contains(&s.session_id)
                 && self.pending_summaries.len() < MAX_SUMMARY_JOBS
@@ -611,7 +643,7 @@ impl App {
     /// True if any session still qualifies for a summary retry.
     pub fn has_retryable_summaries(&self) -> bool {
         self.sessions.iter().any(|s| {
-            (!s.initial_prompt.is_empty() || !s.first_assistant_text.is_empty())
+            wants_llm_summary(s)
                 && !self.summaries.contains_key(&s.session_id)
                 && !self.pending_summaries.contains(&s.session_id)
                 && self
@@ -802,10 +834,15 @@ impl App {
         crate::jump::run_jump(target_pid)
     }
 
-    /// Get the display summary for a session: LLM summary > "..." if pending > raw prompt > "—"
+    /// Get the display summary for a session: Claude Code recap headline > Claude Code
+    /// title > LLM summary > "..." if pending > raw prompt > "—".
     /// Done sessions skip pending state to avoid stuck "..." display.
     pub fn session_summary(&self, session: &AgentSession) -> String {
-        if let Some(summary) = self.summaries.get(&session.session_id) {
+        if !session.recap.is_empty() {
+            sanitize_fallback(&recap_headline(&session.recap), 80)
+        } else if !session.ai_title.is_empty() {
+            sanitize_fallback(&session.ai_title, 80)
+        } else if let Some(summary) = self.summaries.get(&session.session_id) {
             summary.clone()
         } else if matches!(session.status, SessionStatus::Done) {
             // Done sessions: don't wait for pending summary, show fallback immediately
@@ -1046,6 +1083,8 @@ mod tests {
             children: vec![],
             initial_prompt: String::new(),
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: vec![],
             tool_calls: vec![],
             pending_since_ms: 0,
@@ -1096,6 +1135,106 @@ mod tests {
         let limits = vec![rate_limit("claude", 99.0)];
         promote_waiting_to_rate_limited(&mut sessions, &limits);
         assert_eq!(sessions[0].status, SessionStatus::Thinking);
+    }
+
+    #[test]
+    fn recap_headline_extracts_goal_clause() {
+        let cases = [
+            (
+                "We're splitting the parser for issue 42, and the lexer step is done.",
+                "Splitting the parser for issue 42",
+            ),
+            (
+                "We're hardening the server, and the C: image is done; now we're backing up D:.",
+                "Hardening the server",
+            ),
+            (
+                "We're getting PR 12 (the video load failure) ready to merge; CI passed.",
+                "Getting PR 12 (the video load failure) ready to merge",
+            ),
+            (
+                "We're clearing today's backlog: the standup and recap are done.",
+                "Clearing today's backlog",
+            ),
+            (
+                "You were reviewing PR 524: all six threads are resolved.",
+                "Reviewing PR 524",
+            ),
+            (
+                "You’re cleaning up stale epics. The rerun leaves 14.",
+                "Cleaning up stale epics",
+            ),
+        ];
+        for (recap, want) in cases {
+            assert_eq!(recap_headline(recap), want, "recap: {recap}");
+        }
+    }
+
+    #[test]
+    fn recap_headline_falls_back_to_first_sentence() {
+        assert_eq!(
+            recap_headline("PR 535 replaces PR 531's split. Every thread is resolved."),
+            "PR 535 replaces PR 531's split"
+        );
+        assert_eq!(
+            recap_headline("The update-all run is finished: Slack is synced"),
+            "The update-all run is finished: Slack is synced"
+        );
+    }
+
+    fn summary_app() -> App {
+        let mut app = App::new_with_config(
+            Theme::default(),
+            &[],
+            crate::config::PanelVisibility::default(),
+        );
+        app.summaries.clear();
+        app
+    }
+
+    fn summary_session() -> AgentSession {
+        let mut s = waiting_session("claude");
+        s.session_id = "sid".to_string();
+        s.initial_prompt = "first ask".to_string();
+        s
+    }
+
+    #[test]
+    fn session_summary_prefers_recap_headline() {
+        let mut app = summary_app();
+        let mut s = summary_session();
+        s.recap = "We're hardening the server, and the image is done.".to_string();
+        s.ai_title = "Server hardening".to_string();
+        app.summaries
+            .insert("sid".to_string(), "Old LLM title".to_string());
+        assert_eq!(app.session_summary(&s), "Hardening the server");
+    }
+
+    #[test]
+    fn session_summary_prefers_ai_title_over_llm_summary() {
+        let mut app = summary_app();
+        let mut s = summary_session();
+        s.ai_title = "Server hardening".to_string();
+        app.summaries
+            .insert("sid".to_string(), "Old LLM title".to_string());
+        assert_eq!(app.session_summary(&s), "Server hardening");
+    }
+
+    #[test]
+    fn llm_summary_not_needed_when_claude_titled_the_session() {
+        let mut app = summary_app();
+        let mut s = summary_session();
+        app.sessions = vec![s.clone()];
+        assert!(app.has_retryable_summaries());
+
+        s.ai_title = "Server hardening".to_string();
+        app.sessions = vec![s.clone()];
+        assert!(!app.has_retryable_summaries());
+
+        s.ai_title.clear();
+        s.recap = "We're hardening the server.".to_string();
+        app.sessions = vec![s];
+        assert!(!app.has_retryable_summaries());
     }
 
     #[test]

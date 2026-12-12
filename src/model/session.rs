@@ -203,6 +203,10 @@ pub struct AgentSession {
     pub initial_prompt: String,
     /// First assistant response text (text blocks only) — used as summary fallback
     pub first_assistant_text: String,
+    /// Latest Claude Code recap (`away_summary` system line), sanitized and redacted
+    pub recap: String,
+    /// Claude Code's own session title (`ai-title` line)
+    pub ai_title: String,
     /// Recent user/assistant chat tail, excluding tool results and tool inputs.
     pub chat_messages: Vec<ChatMessage>,
     /// Timeline of tool calls extracted from transcript.
@@ -327,6 +331,8 @@ mod tests {
             children: Vec::new(),
             initial_prompt: String::new(),
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: Vec::new(),
             tool_calls: Vec::new(),
             pending_since_ms: 0,

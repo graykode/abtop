@@ -142,6 +142,16 @@ Key line types:
 { "type": "last-prompt", "lastPrompt": "...", "sessionId": "..." }
 ```
 
+**`ai-title`** (Claude Code's own session title; written once, rarely changes):
+```json
+{ "type": "ai-title", "aiTitle": "Auth module refactor", "sessionId": "..." }
+```
+
+**`system` / `away_summary`** (Claude Code's "while you were away" recap; a new line is appended as the session progresses, and many transcripts have none):
+```json
+{ "type": "system", "subtype": "away_summary", "content": "We're refactoring auth, and tests now pass. Next, ..." }
+```
+
 - **Size: 1KB–18MB**. Append-only, new line per message.
 - **Reading strategy**: On first discovery, scan full file to build cumulative token totals. Then watch file size — on growth, read only new bytes appended since last read (track file offset). This gives both lifetime totals and real-time updates without re-reading.
 - **Partial line handling**: new bytes may end mid-JSON-line. Buffer incomplete lines until next read.
@@ -244,7 +254,12 @@ Current task (2nd line under each session):
 
 ## Session Summary Generation
 
-Each session gets a one-line summary title generated via `claude --print`:
+The Summary column prefers what Claude Code already wrote into the transcript (newest line wins):
+1. Latest `away_summary` recap, reduced to its goal clause ("We're splitting X for Y, and ..." → "Splitting X for Y"; otherwise its first sentence). The detail pane shows the full recap, wrapped to 3 rows.
+2. `ai-title`.
+3. abtop's own `claude --print` title (below). Only generated when the session has neither of the above.
+
+abtop's own title is generated via `claude --print`:
 - Spawned as background process with 10s timeout
 - Rejects generic/empty output; falls back to sanitized first prompt (28 chars)
 - Cached to `~/.cache/abtop/summaries.json` (persists across runs)

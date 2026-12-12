@@ -494,6 +494,14 @@ impl ClaudeCollector {
                     if prev.initial_prompt.is_empty() && !delta.initial_prompt.is_empty() {
                         prev.initial_prompt = delta.initial_prompt;
                     }
+                    // Newest wins, but a delta without such a line must not
+                    // wipe the cached value.
+                    if !delta.recap.is_empty() {
+                        prev.recap = delta.recap;
+                    }
+                    if !delta.ai_title.is_empty() {
+                        prev.ai_title = delta.ai_title;
+                    }
                     prev.file_accesses.extend(delta.file_accesses);
                     // Sliding window: drop OLDEST entries past the cap so the
                     // cache always holds the most recent MAX_FILE_ACCESSES.
@@ -533,6 +541,8 @@ impl ClaudeCollector {
             token_history: Vec::new(),
             initial_prompt: String::new(),
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: Vec::new(),
             tool_calls: Vec::new(),
             last_assistant_ts_ms: 0,
@@ -561,6 +571,8 @@ impl ClaudeCollector {
         let compaction_count = cached.compaction_count;
         let initial_prompt = cached.initial_prompt.clone();
         let first_assistant_text = cached.first_assistant_text.clone();
+        let recap = cached.recap.clone();
+        let ai_title = cached.ai_title.clone();
         let chat_messages = cached.chat_messages.clone();
         let tool_calls = cached.tool_calls.clone();
         let file_accesses = cached.file_accesses.clone();
@@ -706,6 +718,8 @@ impl ClaudeCollector {
             children,
             initial_prompt,
             first_assistant_text,
+            recap,
+            ai_title,
             chat_messages,
             tool_calls,
             pending_since_ms: cached.last_assistant_ts_ms,
@@ -1270,6 +1284,10 @@ struct TranscriptResult {
     initial_prompt: String,
     /// First assistant response text (text blocks only, no tool_use)
     first_assistant_text: String,
+    /// Latest `away_summary` recap; newest wins across incremental parses.
+    recap: String,
+    /// Latest `ai-title` value; newest wins across incremental parses.
+    ai_title: String,
     /// Recent real chat messages, excluding tool_result wrappers and tool inputs.
     chat_messages: Vec<ChatMessage>,
     /// Tool call timeline extracted from transcript.
@@ -1355,6 +1373,8 @@ fn parse_transcript_with_previous(
         token_history: Vec::new(),
         initial_prompt: String::new(),
         first_assistant_text: String::new(),
+        recap: String::new(),
+        ai_title: String::new(),
         chat_messages: Vec::new(),
         tool_calls: Vec::new(),
         last_assistant_ts_ms: 0,
@@ -1692,6 +1712,27 @@ fn parse_transcript_with_previous(
                                 }
                             }
                         }
+                        // Claude Code's own session title and its periodic
+                        // "while you were away" recap. Newest line wins.
+                        Some("ai-title") => {
+                            if let Some(title) = val.get("aiTitle").and_then(|v| v.as_str()) {
+                                let title = clean_display_text(title, 100);
+                                if !title.is_empty() {
+                                    result.ai_title = title;
+                                }
+                            }
+                        }
+                        Some("system")
+                            if val.get("subtype").and_then(|v| v.as_str())
+                                == Some("away_summary") =>
+                        {
+                            if let Some(recap) = val.get("content").and_then(|v| v.as_str()) {
+                                let recap = clean_display_text(recap, 600);
+                                if !recap.is_empty() {
+                                    result.recap = recap;
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1823,6 +1864,17 @@ fn encode_cwd_path(cwd: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+/// Prepare Claude-generated display text (title, recap) for the terminal:
+/// collapse whitespace, strip control/bidi characters, redact known secret
+/// prefixes, and bound the length.
+fn clean_display_text(raw: &str, max: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate(
+        &super::redact_secrets(&super::sanitize_terminal_text(&flat)),
+        max,
+    )
 }
 
 fn extract_prompt_text(message: &Value) -> String {
@@ -3126,6 +3178,112 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
         );
         let result = parse_transcript(file.path(), 0);
         assert_eq!(result.initial_prompt, "refactor the auth module");
+    }
+
+    #[test]
+    fn test_parse_transcript_recap_and_ai_title_newest_wins() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut file,
+            &[
+                r#"{"type":"ai-title","aiTitle":"Auth refactor","sessionId":"s"}"#,
+                r#"{"type":"system","subtype":"away_summary","content":"We're refactoring auth, and the token module is half done.","isMeta":false}"#,
+                r#"{"type":"ai-title","aiTitle":"Auth module refactor","sessionId":"s"}"#,
+                r#"{"type":"system","subtype":"away_summary","content":"We're refactoring auth, and tests now pass.","isMeta":false}"#,
+                r#"{"type":"system","subtype":"turn_duration","content":"not a recap"}"#,
+            ],
+        );
+        let result = parse_transcript(file.path(), 0);
+        assert_eq!(result.recap, "We're refactoring auth, and tests now pass.");
+        assert_eq!(result.ai_title, "Auth module refactor");
+    }
+
+    #[test]
+    fn test_parse_transcript_recap_strips_terminal_control_sequences() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut file,
+            &[
+                r#"{"type":"system","subtype":"away_summary","content":"We're fixing \u001b[31mred\u001b[0m text."}"#,
+            ],
+        );
+        let result = parse_transcript(file.path(), 0);
+        assert!(!result.recap.contains('\u{1b}'), "{:?}", result.recap);
+        assert!(result.recap.starts_with("We're fixing"));
+    }
+
+    #[test]
+    fn test_load_session_recap_and_ai_title_survive_incremental_parse() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let sessions = profile.join("sessions");
+        let projects = profile.join("projects");
+        let cwd = temp.path().join("repo");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let pid = 5353;
+        let session_id = "session-5353";
+        let session_path = sessions.join(format!("{}.json", pid));
+        write_session_file(&session_path, pid, session_id, &cwd);
+        let transcript_path = write_transcript(&projects, &cwd, session_id, "first ask");
+        let mut transcript = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(
+            transcript,
+            r#"{{"type":"ai-title","aiTitle":"Auth refactor"}}"#
+        )
+        .unwrap();
+        writeln!(
+            transcript,
+            r#"{{"type":"system","subtype":"away_summary","content":"We're refactoring auth."}}"#
+        )
+        .unwrap();
+        transcript.flush().unwrap();
+
+        let mut collector = ClaudeCollector::new();
+        let process_info = make_proc_info(pid, "claude");
+        let children_map = HashMap::new();
+        let ports = HashMap::new();
+        let config = ConfigDir::new(profile);
+        let ctx =
+            build_discovery_context(&[(session_path.clone(), config.clone())], &process_info, 0);
+        let load = |collector: &mut ClaudeCollector| {
+            collector
+                .load_session(
+                    &session_path,
+                    &config,
+                    &process_info,
+                    &children_map,
+                    &ports,
+                    &ctx,
+                )
+                .unwrap()
+        };
+
+        let first = load(&mut collector);
+        assert_eq!(first.recap, "We're refactoring auth.");
+        assert_eq!(first.ai_title, "Auth refactor");
+
+        // Second tick: a newer recap arrives, no ai-title line in the delta.
+        writeln!(
+            transcript,
+            r#"{{"type":"system","subtype":"away_summary","content":"We're refactoring auth, and tests pass."}}"#
+        )
+        .unwrap();
+        transcript.flush().unwrap();
+
+        let second = load(&mut collector);
+        assert_eq!(second.recap, "We're refactoring auth, and tests pass.");
+        assert_eq!(second.ai_title, "Auth refactor");
+
+        // Third tick: nothing new; cached values must not be wiped.
+        let third = load(&mut collector);
+        assert_eq!(third.recap, "We're refactoring auth, and tests pass.");
+        assert_eq!(third.ai_title, "Auth refactor");
     }
 
     #[test]
