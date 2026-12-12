@@ -226,6 +226,8 @@ impl OpenCodeCollector {
                 children,
                 initial_prompt: ds.title.clone(),
                 first_assistant_text: String::new(),
+                recap: String::new(),
+                ai_title: String::new(),
                 chat_messages: vec![],
                 tool_calls: vec![],
                 pending_since_ms: 0,

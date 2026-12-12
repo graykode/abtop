@@ -86,6 +86,7 @@ static LOCALE_EN: LazyLock<std::collections::HashMap<&str, &str>> = LazyLock::ne
     // Sessions detail
     m.insert("detail.session", "SESSION");
     m.insert("detail.task", "task");
+    m.insert("detail.recap", "recap");
     m.insert("detail.children", "CHILDREN");
     m.insert("detail.subagents", "SUBAGENTS");
     m.insert("detail.mem", "MEM");
@@ -337,6 +338,7 @@ static LOCALE_ZH: LazyLock<std::collections::HashMap<&str, &str>> = LazyLock::ne
     // Sessions detail
     m.insert("detail.session", "会话");
     m.insert("detail.task", "任务");
+    m.insert("detail.recap", "回顾");
     m.insert("detail.children", "子进程");
     m.insert("detail.subagents", "子代理");
     m.insert("detail.mem", "内存");

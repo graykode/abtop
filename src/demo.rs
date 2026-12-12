@@ -90,6 +90,8 @@ pub fn populate_demo(app: &mut App) {
             ],
 
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: vec![
                 ChatMessage {
                     role: ChatRole::User,
@@ -294,6 +296,8 @@ pub fn populate_demo(app: &mut App) {
             children: vec![],
 
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: vec![
                 ChatMessage {
                     role: ChatRole::User,
@@ -365,6 +369,8 @@ pub fn populate_demo(app: &mut App) {
             ],
 
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: vec![
                 ChatMessage {
                     role: ChatRole::User,
@@ -454,6 +460,8 @@ pub fn populate_demo(app: &mut App) {
             }],
 
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: vec![
                 ChatMessage {
                     role: ChatRole::User,
@@ -506,6 +514,8 @@ pub fn populate_demo(app: &mut App) {
             children: vec![],
 
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: vec![],
             initial_prompt: "Refactor Terraform modules for multi-region".into(),
             tool_calls: vec![],

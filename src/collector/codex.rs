@@ -663,6 +663,8 @@ impl CodexCollector {
                 children,
                 initial_prompt: result.initial_prompt,
                 first_assistant_text: String::new(),
+                recap: String::new(),
+                ai_title: String::new(),
                 chat_messages: result.chat_messages,
                 tool_calls: result.tool_calls,
                 pending_since_ms: result.pending_since_ms,

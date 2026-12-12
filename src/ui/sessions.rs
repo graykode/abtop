@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table};
 use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{btop_block_active, fmt_mem_kb, fmt_tokens, grad_at, make_gradient, truncate_str};
 
@@ -558,13 +559,22 @@ pub(crate) fn draw_sessions_panel_active(
         let timeline_side_by_side = timeline_default && has_left_detail;
         let timeline_full_width = timeline_default && !has_left_detail;
 
-        // Always show SESSION header (task) at top, then children/subagents/timeline/file_audit below
+        // Claude Code's latest recap, wrapped under the task line (up to 3 rows).
+        let recap_label = format!("  {} ", t("detail.recap"));
+        let recap_label_w = UnicodeWidthStr::width(recap_label.as_str());
+        let recap_lines = wrap_words(
+            &session.recap,
+            (detail_body.width as usize).saturating_sub(recap_label_w + 1),
+            3,
+        );
+
+        // Always show SESSION header (task, recap) at top, then children/subagents/timeline/file_audit below
         let session_header_h: u16 = {
             let mut h = 1u16; // SESSION title
             if !session.initial_prompt.is_empty() {
                 h += 1;
             }
-            h
+            h + recap_lines.len() as u16
         };
         let has_lower = file_audit_focused
             || timeline_focused
@@ -617,6 +627,17 @@ pub(crate) fn draw_sessions_panel_active(
                         truncate_str(&session.initial_prompt, max_w),
                         Style::default().fg(theme.main_fg),
                     ),
+                ]));
+            }
+            for (i, text) in recap_lines.into_iter().enumerate() {
+                let label = if i == 0 {
+                    recap_label.clone()
+                } else {
+                    " ".repeat(recap_label_w)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(label, Style::default().fg(theme.graph_text)),
+                    Span::styled(text, Style::default().fg(theme.main_fg)),
                 ]));
             }
             f.render_widget(Paragraph::new(lines), header_area);
@@ -1250,6 +1271,38 @@ fn draw_timeline(
     f.render_widget(Paragraph::new(lines), area);
 }
 
+/// Greedy word wrap of `text` to `width` display columns, at most `max_lines`
+/// lines. The last line is truncated with "…" when text remains; words wider
+/// than a line are split by character.
+fn wrap_words(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text.trim();
+    while width > 0 && !rest.is_empty() && lines.len() < max_lines {
+        if lines.len() + 1 == max_lines || UnicodeWidthStr::width(rest) <= width {
+            lines.push(truncate_str(rest, width));
+            break;
+        }
+        // Byte length of the longest prefix that fits (at least one char).
+        let mut fit = 0;
+        let mut used = 0;
+        for (i, ch) in rest.char_indices() {
+            used += UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used > width && i > 0 {
+                break;
+            }
+            fit = i + ch.len_utf8();
+        }
+        let cut = if rest[fit..].starts_with(' ') {
+            fit
+        } else {
+            rest[..fit].rfind(' ').filter(|&i| i > 0).unwrap_or(fit)
+        };
+        lines.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,6 +1363,8 @@ mod tests {
             children: Vec::new(),
             initial_prompt: "prompt".into(),
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: Vec::new(),
             tool_calls: Vec::new(),
             pending_since_ms: 0,
@@ -1392,6 +1447,59 @@ mod tests {
         assert!(
             ide_text.contains("*CCi"),
             "IDE-extension session should get the 'i' suffix\n{ide_text}"
+        );
+    }
+
+    #[test]
+    fn wrap_words_breaks_at_spaces_and_caps_lines() {
+        assert_eq!(
+            wrap_words("one two three four five", 9, 3),
+            vec!["one two", "three", "four five"]
+        );
+        assert_eq!(
+            wrap_words("one two three four five", 9, 2),
+            vec!["one two", "three fo…"]
+        );
+        assert_eq!(wrap_words("ＡＢＣＤ", 4, 2), vec!["ＡＢ", "ＣＤ"]);
+        assert!(wrap_words("", 10, 3).is_empty());
+    }
+
+    #[test]
+    fn detail_pane_shows_full_recap() {
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        let mut session = test_session("sid", "proj");
+        session.recap = "We're hardening the server, and the disk image and recovery stick are done; \
+            now we're backing up the data drive to external storage. Next, verify the copy ENDMARK."
+            .into();
+        app.sessions.push(session);
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw_sessions_panel(
+                    f,
+                    &app,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 100,
+                        height: 24,
+                    },
+                    &app.theme,
+                )
+            })
+            .unwrap();
+        let text = format!("{}", terminal.backend());
+
+        assert!(
+            text.contains("Hardening the server"),
+            "headline in session row\n{text}"
+        );
+        assert!(text.contains("recap"), "recap label in detail pane\n{text}");
+        assert!(
+            text.contains("ENDMARK"),
+            "recap wraps instead of truncating\n{text}"
         );
     }
 
@@ -1511,6 +1619,8 @@ mod tests {
             children: Vec::new(),
             initial_prompt: "prompt".into(),
             first_assistant_text: String::new(),
+            recap: String::new(),
+            ai_title: String::new(),
             chat_messages: Vec::new(),
             tool_calls: Vec::new(),
             pending_since_ms: 0,
