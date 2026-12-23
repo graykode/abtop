@@ -13,8 +13,11 @@ use super::{btop_block_active, fmt_tokens, grad_at, make_gradient, remaining_bar
 /// Data considered "stale" when its updated_at is older than this many seconds.
 const STALE_SECS: u64 = 600;
 
-/// Fixed source order so columns stay stable across runs.
-const SOURCES: &[&str] = &["claude", "codex"];
+/// Base sources always rendered so columns stay stable across runs.
+const BASE_SOURCES: &[&str] = &["claude", "codex"];
+
+/// Minimum column width needed to render a source in full side-by-side mode.
+const MIN_COLUMN_WIDTH: u16 = 14;
 
 pub(crate) fn draw_quota_panel(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     draw_quota_panel_active(f, app, area, theme, false);
@@ -45,32 +48,81 @@ pub(crate) fn draw_quota_panel_active(
     let ticks_per_min = 30usize;
     let tokens_per_min: f64 = rates.iter().rev().take(ticks_per_min).sum();
 
-    // Split into side-by-side columns: one per known source (CLAUDE | CODEX).
-    // Columns are always rendered so the panel layout stays stable even when a
-    // source has no data yet.
-    let num_sources = SOURCES.len() as u16;
-    let col_w = inner.width / num_sources;
-    let content_h = inner.height.saturating_sub(1); // reserve last row for totals
+    // Build ordered list of sources: always keep CLAUDE + CODEX stable,
+    // and dynamically append AGY / AGY-3P when detected.
+    let mut sources: Vec<&str> = BASE_SOURCES.to_vec();
+    let has_agy = app
+        .rate_limits
+        .iter()
+        .any(|r| r.source.eq_ignore_ascii_case("agy"))
+        || app.sessions.iter().any(|s| s.agent_cli == "agy");
+    if has_agy {
+        sources.push("agy");
+    }
+    if app
+        .rate_limits
+        .iter()
+        .any(|r| r.source.eq_ignore_ascii_case("agy-3p"))
+    {
+        sources.push("agy-3p");
+    }
 
-    for (i, source) in SOURCES.iter().enumerate() {
-        let col_x = inner.x + (i as u16) * col_w;
-        let this_w = if i as u16 == num_sources - 1 {
-            inner.width - (i as u16) * col_w
-        } else {
-            col_w
-        };
-        let col_area = Rect {
-            x: col_x,
+    let content_h = inner.height.saturating_sub(1); // reserve last row for totals
+    let num_sources = sources.len() as u16;
+    let fits_columns = num_sources <= 2 || inner.width >= num_sources * MIN_COLUMN_WIDTH;
+
+    if fits_columns {
+        let col_w = inner.width / num_sources;
+        for (i, source) in sources.iter().enumerate() {
+            let col_x = inner.x + (i as u16) * col_w;
+            let this_w = if i as u16 == num_sources - 1 {
+                inner.width - (i as u16) * col_w
+            } else {
+                col_w
+            };
+            let col_area = Rect {
+                x: col_x,
+                y: inner.y,
+                width: this_w,
+                height: content_h,
+            };
+
+            let rl = app
+                .rate_limits
+                .iter()
+                .find(|r| r.source.eq_ignore_ascii_case(source));
+            draw_source_column(f, col_area, source, rl, &cpu_grad, theme, false);
+        }
+    } else if content_h >= 6 && inner.width >= 2 * MIN_COLUMN_WIDTH {
+        // 2x2 compact grid when there is vertical room for 2 rows of 3 lines each.
+        let top_h = content_h / 2;
+        let bot_h = content_h - top_h;
+        let left_w = inner.width / 2;
+        let right_w = inner.width - left_w;
+        for (i, source) in sources.iter().take(4).enumerate() {
+            let row = (i / 2) as u16;
+            let col = (i % 2) as u16;
+            let cell = Rect {
+                x: inner.x + col * left_w,
+                y: inner.y + row * top_h,
+                width: if col == 0 { left_w } else { right_w },
+                height: if row == 0 { top_h } else { bot_h },
+            };
+            let rl = app
+                .rate_limits
+                .iter()
+                .find(|r| r.source.eq_ignore_ascii_case(source));
+            draw_source_column(f, cell, source, rl, &cpu_grad, theme, true);
+        }
+    } else {
+        // Compact single-row-per-source layout for narrow/short desktop boxes.
+        let compact_area = Rect {
+            x: inner.x,
             y: inner.y,
-            width: this_w,
+            width: inner.width,
             height: content_h,
         };
-
-        let rl = app
-            .rate_limits
-            .iter()
-            .find(|r| r.source.eq_ignore_ascii_case(source));
-        draw_source_column(f, col_area, source, rl, &cpu_grad, theme);
+        draw_compact_rows(f, compact_area, app, &sources, &cpu_grad, theme);
     }
 
     // Total tokens summary on last row (full width)
@@ -96,6 +148,98 @@ pub(crate) fn draw_quota_panel_active(
     );
 }
 
+fn draw_compact_rows(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    sources: &[&str],
+    cpu_grad: &[ratatui::style::Color; 101],
+    theme: &Theme,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let show_bars = area.width >= 34;
+    let bar_w = if area.width >= 42 { 4 } else { 2 };
+
+    let mut lines: Vec<Line> = Vec::new();
+    for source in sources.iter().take(area.height as usize) {
+        let rl = app
+            .rate_limits
+            .iter()
+            .find(|r| r.source.eq_ignore_ascii_case(source));
+        let label = format!(" {:<6}", source.to_uppercase());
+        let Some(rl) = rl else {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    label,
+                    Style::default()
+                        .fg(theme.title)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" —", Style::default().fg(theme.inactive_fg)),
+            ]));
+            continue;
+        };
+
+        let is_stale = rl
+            .updated_at
+            .is_some_and(|ts| now.saturating_sub(ts) > STALE_SECS);
+        let source_color = if is_stale {
+            theme.inactive_fg
+        } else {
+            theme.title
+        };
+
+        let mut spans = vec![Span::styled(
+            label,
+            Style::default()
+                .fg(source_color)
+                .add_modifier(Modifier::BOLD),
+        )];
+
+        if let Some(used_pct) = rl.five_hour_pct {
+            let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
+            let c = grad_at(cpu_grad, used_pct);
+            let wlbl = format_window_label(rl.five_hour_window_minutes, t("quota.5h"));
+            spans.push(Span::styled(
+                format!(" {}", wlbl),
+                Style::default().fg(theme.graph_text),
+            ));
+            if show_bars {
+                spans.push(Span::raw(" "));
+                spans.extend(remaining_bar(remaining, bar_w, cpu_grad, theme.meter_bg));
+            }
+            spans.push(Span::styled(
+                format!(" {:>3.0}%", remaining),
+                Style::default().fg(c),
+            ));
+        }
+        if let Some(used_pct) = rl.seven_day_pct {
+            let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
+            let c = grad_at(cpu_grad, used_pct);
+            let wlbl = format_window_label(rl.seven_day_window_minutes, t("quota.7d"));
+            spans.push(Span::styled(
+                format!(" {}", wlbl),
+                Style::default().fg(theme.graph_text),
+            ));
+            if show_bars {
+                spans.push(Span::raw(" "));
+                spans.extend(remaining_bar(remaining, bar_w, cpu_grad, theme.meter_bg));
+            }
+            spans.push(Span::styled(
+                format!(" {:>3.0}%", remaining),
+                Style::default().fg(c),
+            ));
+        }
+
+        lines.push(Line::from(spans));
+    }
+
+    f.render_widget(Paragraph::new(lines), area);
+}
+
 fn draw_source_column(
     f: &mut Frame,
     area: Rect,
@@ -103,6 +247,7 @@ fn draw_source_column(
     rl: Option<&RateLimitInfo>,
     cpu_grad: &[ratatui::style::Color; 101],
     theme: &Theme,
+    compact: bool,
 ) {
     let col_w_usize = area.width as usize;
     let bar_w = col_w_usize.saturating_sub(10).clamp(2, 8);
@@ -110,6 +255,8 @@ fn draw_source_column(
     let Some(rl) = rl else {
         let hint = if source.eq_ignore_ascii_case("claude") {
             t("quota.abtop_setup")
+        } else if source.eq_ignore_ascii_case("agy") || source.eq_ignore_ascii_case("agy-3p") {
+            t("quota.run_agy")
         } else {
             t("quota.run_codex")
         };
@@ -186,17 +333,19 @@ fn draw_source_column(
             Style::default().fg(c),
         ));
         lines.push(Line::from(s));
-        // Always reserve the row so both columns line up vertically;
-        // when there's nothing meaningful to show (stale source or the
-        // cached reset moment is past), render it blank.
-        lines.push(Line::from(Span::styled(
-            if reset.is_empty() {
-                String::new()
-            } else {
-                format!("  {}", reset)
-            },
-            Style::default().fg(theme.graph_text),
-        )));
+        if !compact {
+            // Always reserve the row so both columns line up vertically;
+            // when there's nothing meaningful to show (stale source or the
+            // cached reset moment is past), render it blank.
+            lines.push(Line::from(Span::styled(
+                if reset.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", reset)
+                },
+                Style::default().fg(theme.graph_text),
+            )));
+        }
     }
     if let Some(used_pct) = rl.seven_day_pct {
         let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
@@ -219,17 +368,19 @@ fn draw_source_column(
             Style::default().fg(c),
         ));
         lines.push(Line::from(s));
-        // Always reserve the row so both columns line up vertically;
-        // when there's nothing meaningful to show (stale source or the
-        // cached reset moment is past), render it blank.
-        lines.push(Line::from(Span::styled(
-            if reset.is_empty() {
-                String::new()
-            } else {
-                format!("  {}", reset)
-            },
-            Style::default().fg(theme.graph_text),
-        )));
+        if !compact {
+            // Always reserve the row so both columns line up vertically;
+            // when there's nothing meaningful to show (stale source or the
+            // cached reset moment is past), render it blank.
+            lines.push(Line::from(Span::styled(
+                if reset.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", reset)
+                },
+                Style::default().fg(theme.graph_text),
+            )));
+        }
     }
 
     f.render_widget(Paragraph::new(lines), area);
@@ -280,5 +431,73 @@ pub(crate) fn format_reset_time(reset_ts: u64) -> String {
         let d = diff / 86400;
         let h = (diff % 86400) / 3600;
         format!("{} {}{} {}{}", prefix, d, t("time.d"), h, t("time.h"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PanelVisibility;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn app_with_agy_limits() -> App {
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        app.rate_limits = vec![
+            RateLimitInfo {
+                source: "agy".to_string(),
+                five_hour_pct: Some(19.0),
+                five_hour_resets_at: Some(now + 7200),
+                five_hour_window_minutes: Some(300),
+                seven_day_pct: Some(72.0),
+                seven_day_resets_at: Some(now + 172_800),
+                seven_day_window_minutes: Some(10_080),
+                updated_at: Some(now),
+            },
+            RateLimitInfo {
+                source: "agy-3p".to_string(),
+                five_hour_pct: Some(0.0),
+                five_hour_resets_at: None,
+                five_hour_window_minutes: Some(300),
+                seven_day_pct: Some(81.0),
+                seven_day_resets_at: Some(now + 172_800),
+                seven_day_window_minutes: Some(10_080),
+                updated_at: Some(now),
+            },
+        ];
+        app
+    }
+
+    #[test]
+    fn quota_panel_renders_agy_compact_and_wide() {
+        let app = app_with_agy_limits();
+        let theme = Theme::default();
+
+        // Compact desktop panel width (30x8 -> single-row-per-source)
+        let backend = TestBackend::new(30, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_quota_panel(f, &app, f.area(), &theme))
+            .unwrap();
+        let compact = format!("{}", terminal.backend());
+        assert!(compact.contains("AGY"), "missing AGY:\n{compact}");
+        assert!(compact.contains("AGY-3P"), "missing AGY-3P:\n{compact}");
+        assert!(compact.contains("81%"), "missing 5h remaining:\n{compact}");
+        assert!(compact.contains("28%"), "missing 7d remaining:\n{compact}");
+
+        // Wide panel (64x8 -> 4 side-by-side columns)
+        let backend = TestBackend::new(64, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_quota_panel(f, &app, f.area(), &theme))
+            .unwrap();
+        let wide = format!("{}", terminal.backend());
+        assert!(wide.contains("AGY"), "missing AGY:\n{wide}");
+        assert!(wide.contains("AGY-3P"), "missing AGY-3P:\n{wide}");
+        assert!(wide.contains("81%"), "missing 5h remaining:\n{wide}");
     }
 }

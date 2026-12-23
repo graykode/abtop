@@ -137,6 +137,7 @@ pub(crate) fn draw_sessions_panel_active(
             "claude" => ("*CC", Color::Rgb(217, 119, 87)), // #D97757 terracotta
             "codex" => (">CD", Color::Rgb(122, 157, 255)), // #7A9DFF periwinkle
             "opencode" => ("#OC", Color::Rgb(74, 222, 128)), // #4ADE80 emerald
+            "agy" => ("@AG", Color::Rgb(167, 139, 250)),   // #A78BFA violet
             other => {
                 let fallback: String = other.chars().take(3).collect::<String>().to_uppercase();
                 (
@@ -992,6 +993,10 @@ fn task_row_text(task_text: &str, max_width: usize) -> String {
 }
 
 pub(crate) fn shorten_model(model: &str, is_1m: bool) -> String {
+    // "gemini-4-neon" → "gem4-neon" (Gemini models are natively 1M, no [1m] suffix)
+    if let Some(rest) = model.strip_prefix("gemini-") {
+        return format!("gem{}", rest);
+    }
     // "claude-opus-4-6" → "opus4.6", "claude-sonnet-4-6" → "sonnet4.6", "claude-haiku-4-5" → "haiku4.5"
     let s = model.strip_prefix("claude-").unwrap_or(model);
     let s = s.trim_end_matches("[1m]");
@@ -1518,5 +1523,12 @@ mod tests {
             file_accesses: Vec::new(),
             config_root: "~/.claude".into(),
         }
+    }
+
+    #[test]
+    fn shorten_model_formats_gemini_without_1m_suffix() {
+        assert_eq!(shorten_model("gemini-4-neon", true), "gem4-neon");
+        assert_eq!(shorten_model("gemini-4-carbon", true), "gem4-carbon");
+        assert_eq!(shorten_model("claude-opus-4-6", true), "opus4.6[1m]");
     }
 }

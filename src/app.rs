@@ -90,8 +90,10 @@ pub struct App {
     pub should_quit: bool,
     /// Token rate per tick (delta). Ring buffer for the braille graph.
     pub token_rates: VecDeque<f64>,
-    /// Account-level rate limits (Claude, Codex, etc.)
+    /// Account-level rate limits (Claude, Codex, AGY, etc.)
     pub rate_limits: Vec<RateLimitInfo>,
+    /// File-based Claude rate limits cached between slow polls.
+    file_rate_limits: Vec<RateLimitInfo>,
     /// Per-session previous token totals, keyed by (agent_cli, session_id).
     prev_tokens: HashMap<(String, String), u64>,
     /// Rate limit poll counter (read every 5 ticks = 10s)
@@ -178,6 +180,7 @@ impl App {
             should_quit: false,
             token_rates: VecDeque::with_capacity(GRAPH_HISTORY_LEN),
             rate_limits: Vec::new(),
+            file_rate_limits: Vec::new(),
             prev_tokens: HashMap::new(),
             rate_limit_counter: 5,
             collector,
@@ -535,17 +538,40 @@ impl App {
             self.token_rates.pop_front();
         }
 
-        // Poll rate limits: first tick immediately, then every 5 ticks ≈ 10s
-        if self.rate_limits.is_empty() || self.rate_limit_counter >= 5 {
+        // Poll file-based rate limits (Claude) every 5 ticks ≈ 10s, and always
+        // merge in-memory live rate limits from collectors (Codex, AGY) so
+        // background-polled updates surface on the very next tick.
+        if self.file_rate_limits.is_empty() || self.rate_limit_counter >= 5 {
             self.rate_limit_counter = 0;
             let extra_dirs = self.collector.all_config_dirs();
-            self.rate_limits = read_rate_limits(&extra_dirs);
-            // Merge live rate limits from agent collectors (e.g. Codex JSONL parsing)
-            self.rate_limits.extend(self.collector.agent_rate_limits());
+            self.file_rate_limits = read_rate_limits(&extra_dirs);
         } else {
             self.rate_limit_counter += 1;
         }
+        self.rate_limits = self.file_rate_limits.clone();
+        self.rate_limits.extend(self.collector.agent_rate_limits());
 
+        promote_waiting_to_rate_limited(&mut self.sessions, &self.rate_limits);
+    }
+
+    /// Trigger an immediate refresh, including background quota pollers.
+    pub fn force_refresh(&mut self) {
+        self.collector.force_refresh();
+        self.rate_limit_counter = 5;
+        self.tick();
+    }
+
+    /// True if an initial background rate-limit fetch is still in flight.
+    pub fn has_pending_rate_limits(&self) -> bool {
+        self.collector.has_pending_rate_limits()
+    }
+
+    /// Drain completed background rate-limit fetches and refresh `rate_limits`
+    /// without re-scanning sessions (safe for `--json` / `--once`).
+    pub fn drain_pending_rate_limits(&mut self) {
+        self.collector.drain_rate_limits();
+        self.rate_limits = self.file_rate_limits.clone();
+        self.rate_limits.extend(self.collector.agent_rate_limits());
         promote_waiting_to_rate_limited(&mut self.sessions, &self.rate_limits);
     }
 
@@ -988,7 +1014,7 @@ fn promote_waiting_to_rate_limited(sessions: &mut [AgentSession], rate_limits: &
             continue;
         }
         let over = rate_limits.iter().any(|rl| {
-            rl.source == s.agent_cli
+            rate_limit_applies_to_session(rl, s)
                 && (rl.five_hour_pct.unwrap_or(0.0) > RATE_LIMITED_PCT
                     || rl.seven_day_pct.unwrap_or(0.0) > RATE_LIMITED_PCT)
         });
@@ -998,15 +1024,32 @@ fn promote_waiting_to_rate_limited(sessions: &mut [AgentSession], rate_limits: &
     }
 }
 
+fn rate_limit_applies_to_session(rl: &RateLimitInfo, session: &AgentSession) -> bool {
+    if session.agent_cli == "agy" {
+        let model_lower = session.model.to_ascii_lowercase();
+        let is_3p = model_lower.contains("claude") || model_lower.contains("gpt");
+        if is_3p {
+            rl.source == "agy-3p"
+        } else {
+            rl.source == "agy"
+        }
+    } else {
+        rl.source == session.agent_cli
+    }
+}
+
 fn is_supported_agent_command(cmd: &str) -> bool {
     crate::collector::process::cmd_has_binary(cmd, "claude")
         || crate::collector::process::cmd_has_binary(cmd, "codex")
         || crate::collector::process::cmd_has_binary(cmd, "opencode")
+        || crate::collector::process::cmd_has_binary(cmd, "agy")
 }
 
 fn is_killable_agent_command(cmd: &str) -> bool {
     is_supported_agent_command(cmd)
         && !(crate::collector::process::cmd_has_binary(cmd, "codex") && cmd.contains(" app-server"))
+        && !(crate::collector::process::cmd_has_binary(cmd, "agy")
+            && !crate::collector::agy::is_agy_session_command(cmd))
 }
 
 #[cfg(test)]
@@ -1099,19 +1142,37 @@ mod tests {
     }
 
     #[test]
-    fn supported_agent_command_accepts_opencode() {
+    fn supported_agent_command_accepts_opencode_and_agy() {
         assert!(is_supported_agent_command("/usr/local/bin/claude"));
         assert!(is_supported_agent_command("codex --resume abc"));
         assert!(is_supported_agent_command("/opt/homebrew/bin/opencode"));
+        assert!(is_supported_agent_command("/home/u/.local/bin/agy"));
         assert!(!is_supported_agent_command("node server.js"));
     }
 
     #[test]
-    fn killable_agent_command_rejects_codex_app_server() {
+    fn killable_agent_command_rejects_codex_app_server_and_agy_server() {
         assert!(is_killable_agent_command("codex --resume abc"));
         assert!(is_killable_agent_command("/usr/local/bin/claude"));
+        assert!(is_killable_agent_command("/home/u/.local/bin/agy -c"));
         assert!(!is_killable_agent_command(
             "/Applications/Codex.app/Contents/Resources/codex app-server --analytics-default-enabled"
         ));
+        assert!(!is_killable_agent_command("agy server run"));
+        assert!(!is_killable_agent_command("agy usage --json"));
+    }
+
+    #[test]
+    fn rate_limited_promotion_distinguishes_agy_gemini_and_3p() {
+        let mut gem = waiting_session("agy");
+        gem.model = "gemini-4-neon".to_string();
+        let mut third_party = waiting_session("agy");
+        third_party.model = "claude-opus-5-5".to_string();
+
+        let mut sessions = vec![gem, third_party];
+        let limits = vec![rate_limit("agy-3p", 95.0)];
+        promote_waiting_to_rate_limited(&mut sessions, &limits);
+        assert_eq!(sessions[0].status, SessionStatus::Waiting);
+        assert_eq!(sessions[1].status, SessionStatus::RateLimited);
     }
 }

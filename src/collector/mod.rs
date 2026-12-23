@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod mcp;
@@ -5,6 +6,7 @@ pub mod opencode;
 pub mod process;
 pub mod rate_limit;
 
+pub use agy::AgyCollector;
 pub use claude::ClaudeCollector;
 pub use codex::CodexCollector;
 pub use mcp::McpServer;
@@ -102,6 +104,24 @@ pub trait AgentCollector {
     fn live_rate_limit(&self) -> Option<RateLimitInfo> {
         None
     }
+
+    /// Return all agent-specific rate limit entries (for collectors with
+    /// multiple quota buckets, such as AGY's Gemini + 3P model groups).
+    fn live_rate_limits(&self) -> Vec<RateLimitInfo> {
+        self.live_rate_limit().into_iter().collect()
+    }
+
+    /// True if an initial background rate-limit fetch is still in flight
+    /// with no cached result yet (used by `--json` / `--once`).
+    fn has_pending_rate_limits(&self) -> bool {
+        false
+    }
+
+    /// Drain completed background rate-limit fetches without rescanning sessions.
+    fn drain_rate_limits(&mut self) {}
+
+    /// Trigger an immediate refresh for collectors with background pollers.
+    fn force_refresh(&mut self) {}
 
     /// Return config directories discovered from running agent processes.
     /// Used to feed rate limit lookups across all active config dirs.
@@ -335,6 +355,9 @@ impl MultiCollector {
         if !is_hidden("opencode") {
             collectors.push(Box::new(OpenCodeCollector::new()));
         }
+        if !is_hidden("agy") {
+            collectors.push(Box::new(AgyCollector::new()));
+        }
         let codex_enabled = !is_hidden("codex");
         Self {
             collectors,
@@ -359,8 +382,27 @@ impl MultiCollector {
     pub fn agent_rate_limits(&self) -> Vec<RateLimitInfo> {
         self.collectors
             .iter()
-            .filter_map(|c| c.live_rate_limit())
+            .flat_map(|c| c.live_rate_limits())
             .collect()
+    }
+
+    /// True if any collector has an initial background rate-limit poll in flight.
+    pub fn has_pending_rate_limits(&self) -> bool {
+        self.collectors.iter().any(|c| c.has_pending_rate_limits())
+    }
+
+    /// Drain completed background rate-limit polls without rescanning sessions.
+    pub fn drain_rate_limits(&mut self) {
+        for c in &mut self.collectors {
+            c.drain_rate_limits();
+        }
+    }
+
+    /// Ask all collectors to refresh any background-polled state immediately.
+    pub fn force_refresh(&mut self) {
+        for c in &mut self.collectors {
+            c.force_refresh();
+        }
     }
 
     /// Return all config directories discovered across all collectors.
@@ -507,27 +549,29 @@ mod tests {
     #[test]
     fn with_hidden_empty_keeps_all_collectors() {
         let mc = MultiCollector::with_hidden(&[]);
-        assert_eq!(mc.collectors.len(), 3);
+        assert_eq!(mc.collectors.len(), 4);
     }
 
     #[test]
     fn with_hidden_codex_drops_codex_only() {
         let mc = MultiCollector::with_hidden(&["codex".to_string()]);
-        assert_eq!(mc.collectors.len(), 2);
+        assert_eq!(mc.collectors.len(), 3);
     }
 
     #[test]
     fn with_hidden_is_case_insensitive() {
         let mc = MultiCollector::with_hidden(&["CODEX".to_string()]);
-        assert_eq!(mc.collectors.len(), 2);
+        assert_eq!(mc.collectors.len(), 3);
         let mc = MultiCollector::with_hidden(&["Claude".to_string()]);
-        assert_eq!(mc.collectors.len(), 2);
+        assert_eq!(mc.collectors.len(), 3);
+        let mc = MultiCollector::with_hidden(&["AGY".to_string()]);
+        assert_eq!(mc.collectors.len(), 3);
     }
 
     #[test]
     fn with_hidden_unknown_names_are_ignored() {
         let mc = MultiCollector::with_hidden(&["kiro".to_string(), "gemini".to_string()]);
-        assert_eq!(mc.collectors.len(), 3);
+        assert_eq!(mc.collectors.len(), 4);
     }
 
     #[test]
@@ -536,6 +580,7 @@ mod tests {
             "claude".to_string(),
             "codex".to_string(),
             "opencode".to_string(),
+            "agy".to_string(),
         ]);
         assert!(mc.collectors.is_empty());
     }
