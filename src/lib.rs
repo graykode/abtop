@@ -154,6 +154,11 @@ pub fn run() -> io::Result<()> {
             demo::populate_demo(&mut app);
         } else {
             app.tick_no_summaries();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while app.has_pending_rate_limits() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                app.drain_pending_rate_limits();
+            }
         }
         match serde_json::to_string_pretty(&app.to_snapshot(2000)) {
             Ok(json) => {
@@ -177,11 +182,15 @@ pub fn run() -> io::Result<()> {
             // Wait for summaries: retry-aware budget (up to 30s total to allow 2 × 10s attempts + slack)
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while std::time::Instant::now() < deadline {
+                app.drain_pending_rate_limits();
                 app.drain_and_retry_summaries();
-                if !app.has_pending_summaries() && !app.has_retryable_summaries() {
+                if !app.has_pending_summaries()
+                    && !app.has_retryable_summaries()
+                    && !app.has_pending_rate_limits()
+                {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
         print_snapshot(&app);
@@ -336,7 +345,7 @@ fn handle_key_press(
     } else {
         match key.code {
             KeyCode::Char('q') => app.quit(),
-            KeyCode::Char('r') if !demo_mode => app.tick(),
+            KeyCode::Char('r') if !demo_mode => app.force_refresh(),
             KeyCode::Down | KeyCode::Char('j') => app.select_next(),
             KeyCode::Up | KeyCode::Char('k') => app.select_prev(),
             KeyCode::Right | KeyCode::Tab => app.select_next_narrow_tab(),
