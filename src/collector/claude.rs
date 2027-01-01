@@ -426,11 +426,16 @@ impl ClaudeCollector {
             } else {
                 (0, 0)
             };
+            let previous_message = cached
+                .as_ref()
+                .filter(|_| from_offset > 0)
+                .and_then(|c| c.last_message.clone());
             let delta = parse_transcript_with_previous(
                 tp,
                 from_offset,
                 initial_context_tokens,
                 initial_cache_read,
+                previous_message,
             );
 
             if let Some(mut prev) = cached {
@@ -458,8 +463,9 @@ impl ClaudeCollector {
                     prev.compaction_count += delta.compaction_count;
                     prev.turn_count += delta.turn_count;
                     // Always update current_task from delta — empty means
-                    // latest assistant turn had no tool_use (task cleared)
-                    if delta.turn_count > 0 {
+                    // latest assistant turn had no tool_use (task cleared).
+                    // A continuation record adds no turn but still counts here.
+                    if delta.saw_assistant {
                         prev.current_task = delta.current_task;
                     }
                     if !delta.version.is_empty() {
@@ -471,7 +477,15 @@ impl ClaudeCollector {
                     if delta.last_activity > prev.last_activity {
                         prev.last_activity = delta.last_activity;
                     }
+                    if let (Some(tokens), Some(last)) =
+                        (delta.revised_turn_tokens, prev.token_history.last_mut())
+                    {
+                        *last = tokens;
+                    }
                     prev.token_history.extend(delta.token_history);
+                    if delta.last_message.is_some() {
+                        prev.last_message = delta.last_message;
+                    }
                     if prev.tool_calls.len() < 500 {
                         let remaining = 500 - prev.tool_calls.len();
                         prev.tool_calls
@@ -538,6 +552,9 @@ impl ClaudeCollector {
             last_assistant_ts_ms: 0,
             last_user_ts_ms: 0,
             saw_turn: false,
+            saw_assistant: false,
+            last_message: None,
+            revised_turn_tokens: None,
             file_accesses: Vec::new(),
         };
         let cached = self
@@ -1285,6 +1302,15 @@ struct TranscriptResult {
     /// must not overwrite cached state - otherwise a no-new-data tick
     /// would clear the live pending/thinking markers.
     saw_turn: bool,
+    /// True when this parse observed at least one `assistant` line.
+    saw_assistant: bool,
+    /// Id and usage (input, output, cache read, cache write) of the most
+    /// recent assistant message. Claude Code writes one line per content
+    /// block, repeating both, and a poll can fall between two of those lines.
+    last_message: Option<(String, [u64; 4])>,
+    /// New per-turn token total for a turn counted by an earlier parse, set
+    /// when a later line of the same message reports higher usage.
+    revised_turn_tokens: Option<u64>,
     /// File access audit log extracted from tool_use entries.
     file_accesses: Vec<FileAccess>,
 }
@@ -1324,7 +1350,7 @@ fn file_identity(path: &Path) -> (u64, u64) {
 }
 
 fn parse_transcript(path: &Path, from_offset: u64) -> TranscriptResult {
-    parse_transcript_with_previous(path, from_offset, 0, 0)
+    parse_transcript_with_previous(path, from_offset, 0, 0, None)
 }
 
 fn parse_transcript_with_previous(
@@ -1332,6 +1358,7 @@ fn parse_transcript_with_previous(
     from_offset: u64,
     initial_context_tokens: u64,
     initial_cache_read: u64,
+    previous_message: Option<(String, [u64; 4])>,
 ) -> TranscriptResult {
     let identity = file_identity(path);
     let mut result = TranscriptResult {
@@ -1360,6 +1387,9 @@ fn parse_transcript_with_previous(
         last_assistant_ts_ms: 0,
         last_user_ts_ms: 0,
         saw_turn: false,
+        saw_assistant: false,
+        last_message: None,
+        revised_turn_tokens: None,
         file_accesses: Vec::new(),
     };
 
@@ -1391,6 +1421,10 @@ fn parse_transcript_with_previous(
     } else {
         0
     };
+
+    if from_offset > 0 {
+        result.last_message = previous_message;
+    }
 
     let mut reader = BufReader::new(file);
     if from_offset > 0 {
@@ -1462,7 +1496,23 @@ fn parse_transcript_with_previous(
 
                     match val.get("type").and_then(|t| t.as_str()) {
                         Some("assistant") => {
-                            result.turn_count += 1;
+                            // Lines sharing a `message.id` are one turn with
+                            // one usage report. Lines without an id are each
+                            // counted on their own.
+                            let id = val
+                                .get("message")
+                                .and_then(|m| m.get("id"))
+                                .and_then(|id| id.as_str());
+                            let counted = result
+                                .last_message
+                                .as_ref()
+                                .filter(|(last_id, _)| id == Some(last_id.as_str()))
+                                .map(|(_, usage)| *usage);
+                            if counted.is_none() {
+                                result.turn_count += 1;
+                                result.last_message = id.map(|id| (id.to_string(), [0; 4]));
+                            }
+                            result.saw_assistant = true;
                             // Clear previous task on each new turn so stale tasks
                             // don't persist when latest turn has no tool_use
                             result.current_task = String::new();
@@ -1487,10 +1537,22 @@ fn parse_transcript_with_previous(
                                         .get("cache_creation_input_tokens")
                                         .and_then(|v| v.as_u64())
                                         .unwrap_or(0);
-                                    result.total_input += inp;
-                                    result.total_output += out;
-                                    result.total_cache_read += cr;
-                                    result.total_cache_create += cc;
+                                    // Add only what this message has not
+                                    // reported yet.
+                                    let before = counted.unwrap_or_default();
+                                    let now = [
+                                        inp.max(before[0]),
+                                        out.max(before[1]),
+                                        cr.max(before[2]),
+                                        cc.max(before[3]),
+                                    ];
+                                    result.total_input += now[0] - before[0];
+                                    result.total_output += now[1] - before[1];
+                                    result.total_cache_read += now[2] - before[2];
+                                    result.total_cache_create += now[3] - before[3];
+                                    if let Some((_, usage)) = result.last_message.as_mut() {
+                                        *usage = now;
+                                    }
                                     // Context = input_tokens + cache_read (excludes cache_creation, #54)
                                     // Exception: when cache_read = 0 but cache_creation > 0,
                                     // this is a fresh session creating cache for the first time,
@@ -1520,11 +1582,19 @@ fn parse_transcript_with_previous(
                                     prev_context_tokens = current_context;
                                     prev_cache_read = cr;
                                     result.prev_cache_read = cr;
-                                    if result.context_history.len() < 10_000 {
+                                    if counted.is_none() && result.context_history.len() < 10_000 {
                                         result.context_history.push(result.last_context_tokens);
                                     }
-                                    if result.token_history.len() < 10_000 {
-                                        result.token_history.push(inp + out + cr + cc);
+                                    let turn_tokens: u64 = now.iter().sum();
+                                    if counted.is_none() {
+                                        if result.token_history.len() < 10_000 {
+                                            result.token_history.push(turn_tokens);
+                                        }
+                                    } else if now != before {
+                                        match result.token_history.last_mut() {
+                                            Some(last) => *last = turn_tokens,
+                                            None => result.revised_turn_tokens = Some(turn_tokens),
+                                        }
                                     }
                                 }
                                 // Extract first assistant text (text blocks only) for summary fallback
@@ -4152,5 +4222,118 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
             collector.transcript_cache.contains_key(new_sid),
             "new sid must be present in the cache after poll 2",
         );
+    }
+
+    fn assistant_block(id: &str, output: u64, block: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"2026-03-28T15:00:00Z","message":{{"id":"{id}","model":"claude-opus-4-6","usage":{{"input_tokens":10,"output_tokens":{output},"cache_read_input_tokens":200,"cache_creation_input_tokens":30}},"content":[{block}]}}}}"#
+        )
+    }
+
+    const TEXT_BLOCK: &str = r#"{"type":"text","text":"ok"}"#;
+    const TOOL_BLOCK: &str =
+        r#"{"type":"tool_use","name":"Read","input":{"file_path":"/tmp/a.rs"}}"#;
+
+    #[test]
+    fn test_parse_transcript_counts_each_message_once() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for line in [
+            assistant_block("msg_1", 50, TEXT_BLOCK),
+            assistant_block("msg_1", 50, TOOL_BLOCK),
+            // A tool result between two blocks of one message.
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#
+                .to_string(),
+            assistant_block("msg_1", 50, TOOL_BLOCK),
+            assistant_block("msg_2", 7, TEXT_BLOCK),
+        ] {
+            writeln!(file, "{line}").unwrap();
+        }
+        let result = parse_transcript(file.path(), 0);
+        assert_eq!(result.total_input, 20);
+        assert_eq!(result.total_output, 57);
+        assert_eq!(result.total_cache_read, 400);
+        assert_eq!(result.total_cache_create, 60);
+        assert_eq!(result.turn_count, 2);
+        assert_eq!(result.token_history, vec![290, 247]);
+        assert_eq!(result.context_history.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_transcript_message_split_across_polls() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "{}", assistant_block("msg_1", 5, TEXT_BLOCK)).unwrap();
+        let first = parse_transcript(file.path(), 0);
+        assert_eq!(first.total_output, 5);
+
+        // The next block of the same message lands after the first poll and
+        // reports more output.
+        writeln!(file, "{}", assistant_block("msg_1", 50, TOOL_BLOCK)).unwrap();
+        let delta = parse_transcript_with_previous(
+            file.path(),
+            first.new_offset,
+            first.last_context_tokens,
+            first.prev_cache_read,
+            first.last_message.clone(),
+        );
+        assert_eq!(delta.turn_count, 0);
+        assert_eq!(delta.total_input, 0);
+        assert_eq!(delta.total_output, 45);
+        assert_eq!(delta.total_cache_read, 0);
+        assert_eq!(delta.total_cache_create, 0);
+        assert!(delta.token_history.is_empty());
+        assert_eq!(delta.revised_turn_tokens, Some(290));
+        assert!(delta.saw_assistant);
+        assert_eq!(delta.current_task, "Read tmp/a.rs");
+    }
+
+    #[test]
+    fn test_load_session_merges_message_split_across_polls() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = ConfigDir::new(temp.path().join("profile"));
+        fs::create_dir_all(&config.sessions_dir).unwrap();
+        let cwd = temp.path().join("repo");
+        let sid = "split-session";
+        let pid = 4242;
+        let session_path = config.sessions_dir.join("4242.json");
+        write_session_file(&session_path, pid, sid, &cwd);
+        let transcript = write_transcript(&config.projects_dir, &cwd, sid, "Read the file");
+        let append = |line: String| {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(file, "{line}").unwrap();
+        };
+
+        let process_info = make_proc_info(pid, "claude");
+        let paths = vec![(session_path, config)];
+        let ctx = build_discovery_context(&paths, &process_info, 0);
+        let mut collector = ClaudeCollector::new();
+        let mut collect = || {
+            collector.load_session_paths(
+                &paths,
+                &process_info,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ctx,
+            )
+        };
+        let before = collect().remove(0);
+
+        append(assistant_block("msg_split", 5, TEXT_BLOCK));
+        let first = collect().remove(0);
+        assert_eq!(first.turn_count, before.turn_count + 1);
+        // A poll with nothing new must not forget the last message.
+        collect();
+
+        append(assistant_block("msg_split", 50, TOOL_BLOCK));
+        let second = collect().remove(0);
+        assert_eq!(second.turn_count, first.turn_count);
+        assert_eq!(second.total_input_tokens, first.total_input_tokens);
+        assert_eq!(second.total_output_tokens, first.total_output_tokens + 45);
+        assert_eq!(second.total_cache_read, first.total_cache_read);
+        assert_eq!(second.token_history.len(), first.token_history.len());
+        assert_eq!(second.token_history.last(), Some(&290));
+        assert_eq!(second.current_tasks, vec!["Read tmp/a.rs".to_string()]);
     }
 }
